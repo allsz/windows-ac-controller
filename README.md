@@ -32,27 +32,31 @@ Desenvolvido em **Python 3.11+** com **PySide6 (Qt)**, inspirado nas diretrizes 
   - **Dry:** Cortina verde menta suave
 - **Controle de Temperatura de Alta Precisão:**
   - Steppers vetoriais centralizados `(+)` e `(−)` com limites seguros (18°C a 30°C).
-  - Slider customizado com trilha contínua em gradiente e efeito de arrasto fluido com debounce inteligente (400ms).
+  - Slider customizado com trilha contínua em gradiente e efeito de arrasto fluido com debounce inteligente (250ms).
 - **Cards Interativos:**
   - **Mode:** Seleção rápida entre Cool, Heat, Fan e Dry.
   - **Fan Speed:** Rotação horária suave do ícone ao passar o mouse ou quando selecionado.
   - **Sleep:** Temporizadores rápidos (1h, 2h, 4h, 8h ou Off).
   - **Airflow:** Controle de oscilação contínua (*Swing*) e aleta fixa (*Vertical*) com animação fluida.
 - **Modo Eco:** Interruptor animado para desligar ou ligar a luz do visor do ar-condicionado.
+- **Comandos Rápidos:** Uma única conexão HTTPS reaproveitada, comandos que não esperam a sincronização e cliques repetidos agrupados (só o último valor é enviado).
+- **Conexão Animada:** Ao testar o token, o botão vira um spinner, desliza ao centro e abre em verde com check (ou vermelho com X) antes de mostrar o resultado.
+- **Exclusão de Dados em Etapas:** "Excluir Credenciais e Dados..." abre uma única janela (sem pop-ups nem som do Windows) que confirma, mostra cada etapa da exclusão e lista o que foi removido.
 - **Inicialização Automática com o Windows:** Opção com caixa de seleção integrada diretamente no menu da bandeja ("Iniciar com o Windows"), iniciando de forma silenciosa e minimizada em segundo plano no boot do sistema via Registro do Windows (HKCU, sem exigir permissão de Administrador).
 
 ---
 
 ## Como Usar (Instalação Rápida)
 
-Você **não** precisa instalar Python, clonar repositório ou configurar arquivos de texto complexos. O aplicativo é 100% portátil.
+Você **não** precisa instalar Python, clonar repositório ou configurar arquivos de texto complexos.
 
 ### Passo a Passo:
 
-1. **Baixe o Aplicativo Portátil:**
+1. **Baixe o Aplicativo:**
    - Acesse a aba **[Releases](../../releases)** do repositório no GitHub.
-   - Baixe a versão mais recente do arquivo executável: **`WTC LG.exe`**.
-   - Coloque-o em qualquer pasta de sua preferência (ex: em `Documentos` ou `Arquivos de Programas`).
+   - Baixe o instalador **`WTC-LG-Setup-<versão>.exe`** (recomendado) ou o ZIP portátil **`WTC-LG-Portable-<versão>.zip`**.
+   - Rode o instalador (não pede Administrador) ou extraia o ZIP em qualquer pasta.
+   - Atualizando? Feche o WTC LG pela bandeja antes; o instalador substitui a versão anterior.
 
 2. **Obtenha seu Token PAT (LG ThinQ Connect):**
    - Acesse o portal oficial da LG: 👉 **[connect-pat.lgthinq.com/login](https://connect-pat.lgthinq.com/login)**
@@ -60,15 +64,17 @@ Você **não** precisa instalar Python, clonar repositório ou configurar arquiv
    - Crie um novo **Personal Access Token (PAT)** ou copie o token já existente.
 
 3. **Inicie e Cole no App:**
-   - Dê um duplo clique no **`WTC LG.exe`**.
+   - Abra o **WTC LG** pelo Menu Iniciar (ou o **`WTC LG.exe`** da versão portátil).
    - O aplicativo se abrirá solicitando o token (ou clique no ícone da bandeja junto ao relógio do Windows).
-   - Cole o token no campo **Personal Access Token (PAT)** e clique em **Salvar e Conectar**.
-   - O assistente validará a conexão em tempo real, descobrirá o seu ar-condicionado e pronto!
+   - Cole o token no campo **Personal Access Token (PAT)** e clique em **Testar Conexão e Salvar**.
+   - O assistente validará a conexão em tempo real, descobrirá o seu ar-condicionado; clique em **Salvar e Abrir Painel** e pronto!
 
 > [!NOTE]
-> Suas credenciais são salvas com segurança de nível bancário no cofre local da **Windows DPAPI** (`%APPDATA%/LG-DualInverter-Controller`), criptografadas com a chave do seu próprio usuário do Windows.
+> Suas credenciais são salvas com segurança de nível bancário no cofre local da **Windows DPAPI** (`%APPDATA%\WTC LG`), criptografadas com a chave do seu próprio usuário do Windows.
 >
 > Você também pode ativar a opção **"Iniciar com o Windows"** com 1 clique direto no menu de contexto da bandeja (botão direito no ícone).
+>
+> Para remover tudo deste computador, use **"Excluir Credenciais e Dados..."** no menu. O token continua válido no portal da LG até você revogá-lo lá.
 
 ---
 
@@ -88,12 +94,12 @@ Caso deseje contribuir ou rodar a partir do código fonte em Python:
    python ui_panel.py
    ```
 
-3. **Compilar o Executável Portátil (.exe) com PyInstaller:**
-   ```bash
-   pip install pyinstaller
-   pyinstaller --noconsole --onefile --windowed --add-data "assets;assets" --icon="assets/app_icon.ico" --name "WTC LG" ui_panel.py
+3. **Gerar o instalador e o ZIP portátil:**
+   Requer PyInstaller no venv (`venv\Scripts\python.exe -m pip install pyinstaller`) e o [Inno Setup 6 ou 7](https://jrsoftware.org/isdl.php).
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File scripts\build.ps1
    ```
-   O arquivo final será gerado em `dist/WTC LG.exe`.
+   A versão vem de `__version__` em `ui_panel.py`. Os arquivos saem em `release\`: `WTC-LG-Setup-<versão>.exe`, `WTC-LG-Portable-<versão>.zip` e `SHA256SUMS.txt`.
 
 ---
 
@@ -101,13 +107,21 @@ Caso deseje contribuir ou rodar a partir do código fonte em Python:
 
 ```text
 ├── assets/                 # Ícones vetoriais SVG, assets gráficos e frames
-├── scratch/                # Scripts de testes unitários e validações visuais
-├── .env.example            # Template de variáveis de ambiente seguras
-├── .gitignore              # Regras de exclusão para Git
-├── requirements.txt        # Dependências do projeto
+├── scripts/build.ps1       # Gera instalador (Inno Setup) e ZIP portátil em release/
+├── ui_panel.py             # Aplicativo principal (painel, bandeja, menus)
+├── thinq_client.py         # Cliente LG ThinQ: conexão única, fila de comandos, teste de token
+├── credentials_dialog.py   # Tela "Conectar LG ThinQ"
+├── loading_success.py      # Botão animado do teste de conexão (molas)
+├── clear_data_dialog.py    # Exclusão de dados em etapas
+├── credentials_backend.py  # Cofre DPAPI, preferências e limpeza de dados
+├── theme.py / common.py    # Paletas dos temas e utilitários compartilhados
+├── ac_unit.py              # Desenho vetorial do ar-condicionado
+├── WTC LG.spec             # Configuração do PyInstaller
+├── installer.iss           # Configuração do Inno Setup
 ├── test_connection.py      # Diagnóstico e descoberta de dispositivos LG
 ├── test_control.py         # Teste interativo via terminal
-└── ui_panel.py             # Aplicativo principal (GUI PySide6 + LG ThinQ)
+├── .env.example            # Template de variáveis de ambiente (modo dev)
+└── requirements.txt        # Dependências do projeto
 ```
 
 ---

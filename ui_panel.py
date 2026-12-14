@@ -6,7 +6,7 @@ from PySide6 import QtCore, QtGui, QtWidgets, QtSvg, QtNetwork
 
 from theme import PALETTES, THEME_MODES, get_palette, resolve_theme_name
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 __app_name__ = "WTC LG"
 
 # =====================================================================
