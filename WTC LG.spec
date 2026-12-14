@@ -67,6 +67,7 @@ a = Analysis(
     hiddenimports=[
         'credentials_backend',
         'credentials_dialog',
+        'loading_success',
         'thinqconnect',
         'aiohttp',
     ],

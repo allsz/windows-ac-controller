@@ -12,6 +12,7 @@ Os resultados voltam a thread da interface por sinais Qt (conexao enfileirada au
 
 import asyncio
 import functools
+import itertools
 import threading
 from typing import Optional
 
@@ -26,11 +27,54 @@ class NotConfiguredError(Exception):
     """Nao ha token PAT / device_id configurados."""
 
 
+class ValidationError(Exception):
+    """Falha ao validar credenciais; a mensagem ja vem pronta para o usuario."""
+
+
+def _extract_ac_devices(devices: list) -> list:
+    """Filtra os ar-condicionados da lista da conta (ou usa o primeiro aparelho, se nao houver)."""
+    ac_list = []
+    for d in devices:
+        info = d.get("deviceInfo", {})
+        d_type = str(info.get("deviceType", d.get("deviceType", ""))).upper()
+        if "AIR_CONDITIONER" in d_type or "AC" in d_type:
+            ac_list.append({
+                "deviceId": d.get("deviceId"),
+                "alias": info.get("alias", d.get("alias", "Ar Condicionado LG")),
+                "model": info.get("modelName", d.get("modelName", "Dual Inverter Voice")),
+            })
+    if not ac_list and devices:
+        first = devices[0]
+        info = first.get("deviceInfo", {})
+        ac_list.append({
+            "deviceId": first.get("deviceId"),
+            "alias": info.get("alias", "Dispositivo LG"),
+            "model": info.get("modelName", "Modelo ThinQ"),
+        })
+    return ac_list
+
+
+def _describe_validation_error(e: BaseException) -> str:
+    err_str = str(e)
+    low = err_str.lower()
+    if "401" in err_str or "unauthorized" in low:
+        return "Token de Acesso (PAT) inválido ou expirado. Gere um novo token no portal ThinQ Connect."
+    if "403" in err_str or "forbidden" in low:
+        return "Acesso negado. Verifique se o código do país (ex: BR) corresponde à região da sua conta."
+    if isinstance(e, asyncio.TimeoutError) or "timeout" in low:
+        return "Tempo limite esgotado ao contatar os servidores da LG. Verifique sua conexão com a internet."
+    if "connection" in low or "cannot connect" in low:
+        return "Não foi possível falar com os servidores da LG. Verifique sua conexão com a internet."
+    return f"Falha na comunicação com a API LG: {err_str or type(e).__name__}"
+
+
 class ThinQClient(QtCore.QObject):
     status_updated = QtCore.Signal(dict)
     status_failed = QtCore.Signal()
     status_stale = QtCore.Signal()  # status descartado por ser mais antigo que um comando do usuario
     command_finished = QtCore.Signal(bool, str)
+    # (id do pedido, sucesso, lista de aparelhos ou mensagem de erro)
+    validation_finished = QtCore.Signal(int, bool, object)
 
     def __init__(self, env_dir: Optional[str] = None, parent=None):
         super().__init__(parent)
@@ -45,6 +89,7 @@ class ThinQClient(QtCore.QObject):
         self._closed = False
         # Incrementa a cada comando enviado; um status pedido antes de um comando mais novo e descartado
         self._command_generation = 0
+        self._validation_ids = itertools.count(1)
 
     # ------------------------------------------------------------------
     # API publica (chamada da thread da interface)
@@ -56,6 +101,17 @@ class ThinQClient(QtCore.QObject):
     def send_command(self, payload: dict) -> None:
         self._command_generation += 1
         self._submit(self._post_command(payload), self._on_command_done)
+
+    def validate_credentials(self, pat: str, country: str, client_id: str) -> int:
+        """Testa credenciais ainda nao salvas listando os aparelhos da conta.
+
+        Usa uma sessao HTTP propria e temporaria (as credenciais salvas nao sao tocadas).
+        Retorna o id do pedido, que volta em validation_finished.
+        """
+        request_id = next(self._validation_ids)
+        callback = functools.partial(self._on_validation_done, request_id)
+        self._submit(self._validate(pat, country, client_id), callback)
+        return request_id
 
     def close(self) -> None:
         """Encerra a thread de rede e fecha a sessao HTTP."""
@@ -150,6 +206,27 @@ class ThinQClient(QtCore.QObject):
             print(f"[ThinQ] << Comando executado com sucesso: {res}", flush=True)
             return res
 
+    async def _validate(self, pat: str, country: str, client_id: str) -> list:
+        from aiohttp import ClientSession, ClientTimeout
+        from thinqconnect import ThinQApi
+
+        try:
+            async with ClientSession(timeout=ClientTimeout(total=REQUEST_TIMEOUT_SECONDS)) as session:
+                api = ThinQApi(session=session, access_token=pat, country_code=country, client_id=client_id)
+                resp = await api.async_get_device_list()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            raise ValidationError(_describe_validation_error(e)) from e
+
+        devices = resp if isinstance(resp, list) else getattr(resp, "body", None)
+        if not isinstance(devices, list):
+            raise ValidationError("Não foi possível conectar aos servidores da LG. Verifique se o token PAT é válido.")
+        ac_list = _extract_ac_devices(devices)
+        if not ac_list:
+            raise ValidationError("Nenhum ar-condicionado encontrado na sua conta LG ThinQ.")
+        return ac_list
+
     # ------------------------------------------------------------------
     # Retorno para a thread da interface (emite sinais; Qt enfileira)
     # ------------------------------------------------------------------
@@ -188,3 +265,17 @@ class ThinQClient(QtCore.QObject):
             self.command_finished.emit(False, str(e))
             return
         self.command_finished.emit(True, str(res))
+
+    def _on_validation_done(self, request_id: int, fut) -> None:
+        if self._closed or fut.cancelled():
+            return
+        try:
+            devices = fut.result()
+        except ValidationError as e:
+            self.validation_finished.emit(request_id, False, str(e))
+            return
+        except BaseException as e:
+            print(f"[ThinQ Validation Error]: {e!r}", flush=True)
+            self.validation_finished.emit(request_id, False, f"Erro inesperado: {e}")
+            return
+        self.validation_finished.emit(request_id, True, devices)
