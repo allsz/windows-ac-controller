@@ -1352,6 +1352,10 @@ class ACPanelWidget(QtWidgets.QFrame):
         self._client.status_stale.connect(self._on_status_stale)
         self._client.command_finished.connect(self._on_command_finished)
         self._resync_scheduled = False
+        self._sync_watchdog = QtCore.QTimer(self)
+        self._sync_watchdog.setSingleShot(True)
+        self._sync_watchdog.setInterval(25000)
+        self._sync_watchdog.timeout.connect(self._on_sync_watchdog)
 
         self._temp_debounce_timer = QtCore.QTimer(self)
         self._temp_debounce_timer.setSingleShot(True)
@@ -2074,6 +2078,13 @@ class ACPanelWidget(QtWidgets.QFrame):
         """Consulta o status em tempo real do aparelho via nuvem LG ThinQ em segundo plano"""
         self.set_connection_status("syncing")
         self._client.get_status()
+        # Rede de seguranca: se nenhuma resposta chegar (timeout da LG e de 15 s), nao fica girando para sempre
+        self._sync_watchdog.start()
+
+    def _on_sync_watchdog(self):
+        if getattr(self, "connection_status", "") == "syncing":
+            print("[ThinQ] Sem resposta de status; marcando como desconectado.", flush=True)
+            self.set_connection_status("disconnected")
 
     def _on_sync_failed(self):
         self.set_connection_status("disconnected")
@@ -2100,7 +2111,19 @@ class ACPanelWidget(QtWidgets.QFrame):
         self._client.send_command(payload)
 
     def _apply_thinq_status(self, data: dict):
-        """Aplica os valores reais retornados pela API LG ThinQ na interface"""
+        """Aplica os valores reais retornados pela API LG ThinQ na interface.
+
+        Um campo inesperado na resposta nunca pode deixar o painel preso em "Sincronizando...":
+        o erro e registrado e o status e resolvido de qualquer forma.
+        """
+        try:
+            self._apply_thinq_fields(data)
+        except Exception as e:
+            print(f"[ThinQ] Falha ao aplicar status ({e!r}); dados: {data}", flush=True)
+        finally:
+            self.set_connection_status("connected")
+
+    def _apply_thinq_fields(self, data: dict):
         op = data.get("operation", {})
         power_str = op.get("airConOperationMode", "")
         if power_str:
@@ -2158,15 +2181,16 @@ class ACPanelWidget(QtWidgets.QFrame):
 
         sleep = data.get("sleepTimer", {})
         if sleep.get("relativeStopTimer") == "SET":
-            hrs = sleep.get("relativeHourToStop", 0)
+            try:
+                hrs = int(sleep.get("relativeHourToStop") or 0)
+            except (TypeError, ValueError):
+                hrs = 0
             if hrs > 0:
                 self.sleep_state = f"{hrs}h"
                 self.card_sleep.set_value(self.tr_text(self.sleep_state))
         elif sleep.get("relativeStopTimer") == "UNSET":
             self.sleep_state = "Off"
             self.card_sleep.set_value(self.tr_text("Off"))
-
-        self.set_connection_status("connected")
 
     def set_power(self, power: bool):
         """Define o estado de energia em todos os componentes visuais"""
