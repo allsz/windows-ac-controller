@@ -5,12 +5,16 @@ Uma unica thread de rede com event loop proprio e uma unica ClientSession (conex
 reaproveitada) atendem todas as chamadas. Isso substitui o modelo anterior de "uma QThread +
 event loop + sessao + leitura do cofre DPAPI por clique".
 
-As chamadas sao serializadas por um asyncio.Lock, entao comandos rapidos chegam ao aparelho na
-mesma ordem em que foram disparados e uma consulta de status nunca corre contra um comando.
+Comandos passam por uma fila unica (um comando por vez, na ordem dos cliques). Enquanto um comando
+esta em voo, cliques repetidos na mesma configuracao (ex.: modo Cool -> Heat -> Fan) substituem o
+pedido ainda nao enviado, entao o aparelho recebe so o ultimo valor em vez de uma viagem a nuvem por
+clique. Consultas de status correm em paralelo e nunca atrasam um comando: um status pedido antes de
+um comando mais novo e descartado (ver _command_generation).
 Os resultados voltam a thread da interface por sinais Qt (conexao enfileirada automatica).
 """
 
 import asyncio
+from collections import OrderedDict
 import functools
 import threading
 from typing import Optional
@@ -20,6 +24,9 @@ from PySide6 import QtCore
 import credentials_backend
 
 REQUEST_TIMEOUT_SECONDS = 15
+# Mantem a conexao HTTPS aberta entre aberturas do painel (padrao do aiohttp e 15 s), evitando
+# um novo handshake TCP+TLS com a nuvem LG no primeiro clique.
+KEEPALIVE_SECONDS = 120
 
 
 class NotConfiguredError(Exception):
@@ -38,7 +45,10 @@ class ThinQClient(QtCore.QObject):
         self._start_lock = threading.Lock()
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._thread: Optional[threading.Thread] = None
-        self._lock: Optional[asyncio.Lock] = None
+        self._api_lock: Optional[asyncio.Lock] = None
+        # Comandos aguardando envio, por chave de topo do payload (so vive no event loop de rede)
+        self._pending: "OrderedDict[str, dict]" = OrderedDict()
+        self._worker: Optional[asyncio.Task] = None
         self._session = None
         self._api = None
         self._api_key = None
@@ -55,7 +65,10 @@ class ThinQClient(QtCore.QObject):
 
     def send_command(self, payload: dict) -> None:
         self._command_generation += 1
-        self._submit(self._post_command(payload), self._on_command_done)
+        loop = self._ensure_loop()
+        if loop is None:
+            return
+        loop.call_soon_threadsafe(self._enqueue_command, payload)
 
     def close(self) -> None:
         """Encerra a thread de rede e fecha a sessao HTTP."""
@@ -79,7 +92,7 @@ class ThinQClient(QtCore.QObject):
                 return self._loop
 
             loop = asyncio.new_event_loop()
-            self._lock = asyncio.Lock()
+            self._api_lock = asyncio.Lock()
 
             def runner():
                 asyncio.set_event_loop(loop)
@@ -117,13 +130,20 @@ class ThinQClient(QtCore.QObject):
         if not creds:
             raise NotConfiguredError("Credenciais LG ThinQ nao configuradas")
 
+        async with self._api_lock:
+            return await self._get_api_locked(creds)
+
+    async def _get_api_locked(self, creds):
         key = (creds["pat"], creds.get("country", "BR"), creds.get("client_id", "windows_ac_tray_app"))
         if self._api is None or key != self._api_key:
-            from aiohttp import ClientSession, ClientTimeout
+            from aiohttp import ClientSession, ClientTimeout, TCPConnector
             from thinqconnect import ThinQApi
 
             await self._drop_api()
-            self._session = ClientSession(timeout=ClientTimeout(total=REQUEST_TIMEOUT_SECONDS))
+            self._session = ClientSession(
+                timeout=ClientTimeout(total=REQUEST_TIMEOUT_SECONDS),
+                connector=TCPConnector(keepalive_timeout=KEEPALIVE_SECONDS),
+            )
             self._api = ThinQApi(
                 session=self._session,
                 access_token=key[0],
@@ -137,18 +157,40 @@ class ThinQClient(QtCore.QObject):
     # Operacoes (executam no event loop de rede)
     # ------------------------------------------------------------------
     async def _fetch_status(self):
-        async with self._lock:
-            api, device_id = await self._get_api()
-            res = await api.async_get_device_status(device_id)
-            return res.body if hasattr(res, "body") else res
+        api, device_id = await self._get_api()
+        res = await api.async_get_device_status(device_id)
+        return res.body if hasattr(res, "body") else res
+
+    def _enqueue_command(self, payload: dict) -> None:
+        """Roda no event loop. Um novo valor para a mesma configuracao substitui o que ainda nao saiu."""
+        if self._closed:
+            return
+        key = next(iter(payload), "")
+        if self._pending.pop(key, None) is not None:
+            print(f"[ThinQ] Comando '{key}' substituido por um mais recente antes do envio.", flush=True)
+        self._pending[key] = payload
+        if self._worker is None or self._worker.done():
+            self._worker = asyncio.get_running_loop().create_task(self._drain_commands())
+
+    async def _drain_commands(self) -> None:
+        while self._pending and not self._closed:
+            _, payload = self._pending.popitem(last=False)
+            try:
+                res = await self._post_command(payload)
+            except NotConfiguredError as e:
+                self._emit_command_result(False, str(e))
+            except Exception as e:
+                print(f"[ThinQ Command Error]: {e!r}", flush=True)
+                self._emit_command_result(False, str(e))
+            else:
+                self._emit_command_result(True, str(res))
 
     async def _post_command(self, payload: dict):
-        async with self._lock:
-            api, device_id = await self._get_api()
-            print(f"[ThinQ] >> Enviando comando: {payload}", flush=True)
-            res = await api.async_post_device_control(device_id, payload)
-            print(f"[ThinQ] << Comando executado com sucesso: {res}", flush=True)
-            return res
+        api, device_id = await self._get_api()
+        print(f"[ThinQ] >> Enviando comando: {payload}", flush=True)
+        res = await api.async_post_device_control(device_id, payload)
+        print(f"[ThinQ] << Comando executado com sucesso: {res}", flush=True)
+        return res
 
     # ------------------------------------------------------------------
     # Retorno para a thread da interface (emite sinais; Qt enfileira)
@@ -175,16 +217,6 @@ class ThinQClient(QtCore.QObject):
         else:
             self.status_failed.emit()
 
-    def _on_command_done(self, fut) -> None:
-        if self._closed or fut.cancelled():
-            return
-        try:
-            res = fut.result()
-        except NotConfiguredError as e:
-            self.command_finished.emit(False, str(e))
-            return
-        except BaseException as e:
-            print(f"[ThinQ Command Error]: {e!r}", flush=True)
-            self.command_finished.emit(False, str(e))
-            return
-        self.command_finished.emit(True, str(res))
+    def _emit_command_result(self, ok: bool, message: str) -> None:
+        if not self._closed:
+            self.command_finished.emit(ok, message)
