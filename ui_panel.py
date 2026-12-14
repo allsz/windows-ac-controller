@@ -2727,7 +2727,8 @@ class TrayApplication:
     def _open_credentials_dialog(self):
         from credentials_dialog import CredentialsDialog
         theme_mode = getattr(self.window.panel, "theme_mode", "system")
-        dlg = CredentialsDialog(theme_mode=theme_mode)
+        # Reaproveita o cliente de rede do painel para o teste de conexão (issue #5)
+        dlg = CredentialsDialog(theme_mode=theme_mode, client=getattr(self.window.panel, "_client", None))
         if dlg.exec():
             # O botão do diálogo diz "Concluir e Abrir Painel": abre o painel (show_popup também
             # sincroniza o status). O atraso deixa o diálogo terminar de fechar antes de o painel
