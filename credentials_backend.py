@@ -236,53 +236,73 @@ def clear_credentials() -> None:
         except OSError:
             pass
 
-def purge_all_app_data() -> None:
-    """Exclui permanentemente todos os dados do aplicativo do computador (LGPD/GDPR):
-    - Cofre DPAPI de credenciais (%APPDATA%/WTC LG e legado %APPDATA%/LG-DualInverter-Controller)
-    - Preferências salvas no Registro do Windows (HKCU/Software/WTC LG e HKCU/Software/LGAirConditioner)
-    - Inicialização automática com o Windows (HKCU/Software/Microsoft/Windows/CurrentVersion/Run)
-    """
-    import shutil
-    import winreg
-    from PySide6 import QtCore
+def _mask_secret(value: str) -> str:
+    value = value or ""
+    if len(value) <= 8:
+        return "•" * len(value)
+    return f"{value[:4]}••••{value[-4:]}"
 
-    # 1. Limpa cofre de credenciais e diretórios no %APPDATA%
+
+def describe_saved_credentials() -> Optional[Dict[str, str]]:
+    """Resumo do que está no cofre (token mascarado), para mostrar o que será/foi excluído."""
+    creds = load_credentials()
+    if not creds:
+        return None
+    return {
+        "pat": _mask_secret(creds.get("pat", "")),
+        "client_id": creds.get("client_id", ""),
+        "country": creds.get("country", ""),
+        "device_id": _mask_secret(creds.get("device_id", "")),
+    }
+
+
+def delete_vault_files() -> list:
+    """Apaga o cofre DPAPI e as pastas do app em %APPDATA%. Retorna as pastas removidas."""
+    import shutil
+
     appdata = os.getenv("APPDATA") or os.path.expanduser("~")
+    removed = []
     for folder_name in ["WTC LG", "LG-DualInverter-Controller"]:
         dir_path = os.path.join(appdata, folder_name)
         if os.path.exists(dir_path):
-            try:
-                shutil.rmtree(dir_path, ignore_errors=True)
-            except Exception:
-                pass
+            shutil.rmtree(dir_path, ignore_errors=True)
+            if not os.path.exists(dir_path):
+                removed.append(dir_path)
+    return removed
 
-    # 2. Limpa QSettings
-    try:
-        prefs_wtc = QtCore.QSettings("WTC LG", "Preferences")
-        prefs_wtc.clear()
-        prefs_wtc.sync()
-    except Exception:
-        pass
 
-    try:
-        prefs_legacy = QtCore.QSettings("LGAirConditioner", "Preferences")
-        prefs_legacy.clear()
-        prefs_legacy.sync()
-    except Exception:
-        pass
+def delete_preferences() -> list:
+    """Apaga as preferências (QSettings / Registro HKCU). Retorna as chaves removidas."""
+    import winreg
+    from PySide6 import QtCore
 
-    # 3. Limpa chaves do Registro para garantir remoção completa das árvores de software
+    for org in ["WTC LG", "LGAirConditioner"]:
+        try:
+            prefs = QtCore.QSettings(org, "Preferences")
+            prefs.clear()
+            prefs.sync()
+        except Exception:
+            pass
+
+    removed = []
     for reg_path in [r"Software\WTC LG", r"Software\LGAirConditioner"]:
-        try:
-            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, reg_path + r"\Preferences")
-        except Exception:
-            pass
-        try:
-            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, reg_path)
-        except Exception:
-            pass
+        existed = False
+        for sub in (reg_path + r"\Preferences", reg_path):
+            try:
+                winreg.DeleteKey(winreg.HKEY_CURRENT_USER, sub)
+                existed = True
+            except OSError:
+                pass
+        if existed:
+            removed.append("HKCU\\" + reg_path)
+    return removed
 
-    # 4. Remove do Run (Autostart)
+
+def delete_autostart() -> list:
+    """Remove a entrada de iniciar com o Windows. Retorna os nomes removidos."""
+    import winreg
+
+    removed = []
     try:
         run_key = winreg.OpenKey(
             winreg.HKEY_CURRENT_USER,
@@ -290,12 +310,26 @@ def purge_all_app_data() -> None:
             0,
             winreg.KEY_SET_VALUE
         )
+    except OSError:
+        return removed
+    try:
         for app_name in ["WTC LG", "LGAirConditioner"]:
             try:
                 winreg.DeleteValue(run_key, app_name)
-            except Exception:
+                removed.append(app_name)
+            except OSError:
                 pass
+    finally:
         winreg.CloseKey(run_key)
-    except Exception:
-        pass
+    return removed
 
+
+def purge_all_app_data() -> None:
+    """Exclui permanentemente todos os dados do aplicativo do computador (LGPD/GDPR):
+    - Cofre DPAPI de credenciais (%APPDATA%/WTC LG e legado %APPDATA%/LG-DualInverter-Controller)
+    - Preferências salvas no Registro do Windows (HKCU/Software/WTC LG e HKCU/Software/LGAirConditioner)
+    - Inicialização automática com o Windows (HKCU/Software/Microsoft/Windows/CurrentVersion/Run)
+    """
+    delete_vault_files()
+    delete_preferences()
+    delete_autostart()
