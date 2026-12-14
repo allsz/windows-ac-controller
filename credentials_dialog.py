@@ -7,21 +7,25 @@ Projetado com princípios do Impeccable:
 - Resolução automática do tema do sistema operacional Windows por padrão.
 - Alternância de visibilidade do token PAT (Mostrar/Ocultar com ícones SVG).
 - Atalho direto para o portal oficial LG ThinQ Developer (Connect).
-- Estados explícitos de validação com micro-animação, cartão de dispositivo encontrado e recuperação de erros.
+- Teste de conexão animado (loading_success.py): o botão vira um spinner, desliza até o centro,
+  abre em verde com check (ou em vermelho com X) e só então mostra a mensagem do resultado.
+- A chamada à API da LG fica no ThinQClient (validate_credentials); o diálogo só cuida da interface.
 - Integração transparente e segura com Windows DPAPI.
 """
 
 import sys
 import os
-import asyncio
-from typing import Optional, List, Dict, Any
-from PySide6 import QtCore, QtGui, QtWidgets, QtSvg
-from aiohttp import ClientSession
-from thinqconnect import ThinQApi
+from typing import Optional
+from PySide6 import QtCore, QtGui, QtWidgets
 
 import credentials_backend
 from common import FONT_STACK, init_app_fonts, svg_to_pixmap
+from loading_success import LoadingSuccessButton, MotionClock, Spring, clamp
 from theme import resolve_theme_palette
+from thinq_client import ThinQClient
+
+# Tempo mínimo do spinner, para o resultado não "piscar" quando a LG responde rápido
+MIN_LOADING_SECONDS = 0.9
 
 # ---------------------------------------------------------------------
 # Ícones Minimalistas Vetoriais (SVG puros)
@@ -29,12 +33,6 @@ from theme import resolve_theme_palette
 SVG_KEY = """<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="{color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>"""
 
 SVG_SHIELD = """<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="{color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>"""
-
-SVG_CHECK_CIRCLE = """<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="{color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>"""
-
-SVG_ALERT_CIRCLE = """<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="{color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>"""
-
-SVG_REFRESH = """<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="{color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>"""
 
 SVG_CLOSE = """<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="{color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>"""
 
@@ -45,88 +43,12 @@ SVG_EYE_OFF = """<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" 
 SVG_AC = """<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="{color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="12" rx="2"/><line x1="6" y1="12" x2="18" y2="12"/><line x1="6" y1="18" x2="6" y2="20"/><line x1="12" y1="18" x2="12" y2="20"/><line x1="18" y1="18" x2="18" y2="20"/></svg>"""
 
 # ---------------------------------------------------------------------
-# Worker Assíncrono de Validação com a LG ThinQ API
-# ---------------------------------------------------------------------
-class ValidationWorker(QtCore.QThread):
-    finished_success = QtCore.Signal(list)
-    finished_error = QtCore.Signal(str)
-
-    def __init__(self, pat: str, country: str, client_id: str):
-        super().__init__()
-        self.pat = pat
-        self.country = country
-        self.client_id = client_id
-
-    def run(self):
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-        try:
-            loop.run_until_complete(self._validate())
-        except Exception as e:
-            self.finished_error.emit(f"Erro inesperado: {str(e)}")
-        finally:
-            loop.close()
-
-    async def _validate(self):
-        try:
-            async with ClientSession() as session:
-                api = ThinQApi(
-                    session=session,
-                    access_token=self.pat,
-                    country_code=self.country,
-                    client_id=self.client_id
-                )
-                resp = await api.async_get_device_list()
-                devices = resp if isinstance(resp, list) else getattr(resp, "body", [])
-
-                if not devices and not isinstance(resp, (list, dict)):
-                    self.finished_error.emit("Não foi possível conectar aos servidores da LG. Verifique se o token PAT é válido.")
-                    return
-
-                ac_list = []
-                for d in devices:
-                    info = d.get("deviceInfo", {})
-                    d_type = str(info.get("deviceType", d.get("deviceType", ""))).upper()
-                    if "AIR_CONDITIONER" in d_type or "AC" in d_type:
-                        ac_list.append({
-                            "deviceId": d.get("deviceId"),
-                            "alias": info.get("alias", d.get("alias", "Ar Condicionado LG")),
-                            "model": info.get("modelName", d.get("modelName", "Dual Inverter Voice"))
-                        })
-
-                if not ac_list:
-                    if devices:
-                        first = devices[0]
-                        info = first.get("deviceInfo", {})
-                        ac_list.append({
-                            "deviceId": first.get("deviceId"),
-                            "alias": info.get("alias", "Dispositivo LG"),
-                            "model": info.get("modelName", "Modelo ThinQ")
-                        })
-                    else:
-                        self.finished_error.emit("Nenhum ar-condicionado encontrado na sua conta LG ThinQ.")
-                        return
-
-                self.finished_success.emit(ac_list)
-
-        except Exception as e:
-            err_str = str(e)
-            if "401" in err_str or "unauthorized" in err_str.lower():
-                self.finished_error.emit("Token de Acesso (PAT) inválido ou expirado. Gere um novo token no portal ThinQ Connect.")
-            elif "403" in err_str or "forbidden" in err_str.lower():
-                self.finished_error.emit("Acesso negado. Verifique se o código do país (ex: BR) corresponde à região da sua conta.")
-            elif "timeout" in err_str.lower() or "connection" in err_str.lower():
-                self.finished_error.emit("Tempo limite esgotado ao contatar os servidores da LG. Verifique sua conexão com a internet.")
-            else:
-                self.finished_error.emit(f"Falha na comunicação com a API LG: {err_str}")
-
-# ---------------------------------------------------------------------
 # Diálogo Principal de Credenciais
 # ---------------------------------------------------------------------
 class CredentialsDialog(QtWidgets.QDialog):
     credentials_saved = QtCore.Signal(dict)
 
-    def __init__(self, parent=None, theme_mode: Optional[str] = None):
+    def __init__(self, parent=None, theme_mode: Optional[str] = None, client: Optional[ThinQClient] = None):
         super().__init__(parent)
         init_app_fonts()
 
@@ -146,15 +68,21 @@ class CredentialsDialog(QtWidgets.QDialog):
 
         self._resolved_theme, self.palette = resolve_theme_palette(theme_mode)
         self._devices_found = []
-        self._worker: Optional[ValidationWorker] = None
         self._drag_pos = None
         self._pat_visible = False
-        self._spin_angle = 0
 
-        # Timer de rotação suave do spinner de validação
-        self._spin_timer = QtCore.QTimer(self)
-        self._spin_timer.setInterval(40)
-        self._spin_timer.timeout.connect(self._step_spin)
+        # Rede: reaproveita o cliente do painel; sem ele (primeira execução), usa um próprio
+        self._owns_client = client is None
+        self._client = client if client is not None else ThinQClient(parent=self)
+        self._client.validation_finished.connect(self._on_validation_finished)
+        self._pending_request: Optional[int] = None
+        self._result: Optional[tuple] = None
+
+        # Fades do formulário e da mensagem: --spring-fade (420 32) do tokens.css
+        self._form_fade = Spring(1, 420, 32)
+        self._msg_fade = Spring(0, 420, 32)
+        self._fade_clock = MotionClock(self._fade_frame, self._fade_render, self)
+        self._fade_clock.idle_check = lambda: self._form_fade.settled() and self._msg_fade.settled()
 
         self._setup_ui()
         self._apply_theme()
@@ -341,24 +269,45 @@ class CredentialsDialog(QtWidgets.QDialog):
 
         form_layout.addLayout(btn_box)
         self.stack.addWidget(page_form)
+        self.page_form = page_form
+        self._form_opacity = QtWidgets.QGraphicsOpacityEffect(page_form)
+        self._form_opacity.setOpacity(1.0)
+        self._form_opacity.setEnabled(False)
+        page_form.setGraphicsEffect(self._form_opacity)
+
+        # O botão real some (sem mexer no layout) enquanto a versão animada está na tela
+        sp = self.btn_validate.sizePolicy()
+        sp.setRetainSizeWhenHidden(True)
+        self.btn_validate.setSizePolicy(sp)
 
         # ---- Página 1: Status de Validação (Carregando / Sucesso / Erro) ----
         self.page_status = QtWidgets.QWidget()
-        self.status_layout = QtWidgets.QVBoxLayout(self.page_status)
-        self.status_layout.setContentsMargins(12, 20, 12, 12)
+        page_status_layout = QtWidgets.QVBoxLayout(self.page_status)
+        page_status_layout.setContentsMargins(0, 0, 0, 0)
+        page_status_layout.setSpacing(0)
+
+        # Lugar onde a pílula animada (verde/vermelha) fica depois de sair do centro
+        self.pill_slot = QtWidgets.QWidget()
+        self.pill_slot.setFixedHeight(LoadingSuccessButton.HEIGHT)
+        page_status_layout.addSpacing(28)
+        page_status_layout.addWidget(self.pill_slot)
+
+        # Mensagem do resultado: aparece com fade + leve subida depois da animação do botão
+        self.status_body = QtWidgets.QWidget()
+        self._msg_opacity = QtWidgets.QGraphicsOpacityEffect(self.status_body)
+        self._msg_opacity.setOpacity(0.0)
+        self.status_body.setGraphicsEffect(self._msg_opacity)
+        page_status_layout.addWidget(self.status_body, 1)
+
+        self.status_layout = QtWidgets.QVBoxLayout(self.status_body)
+        self.status_layout.setContentsMargins(12, 22, 12, 12)
         self.status_layout.setSpacing(18)
-        self.status_layout.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
 
-        self.lbl_status_icon = QtWidgets.QLabel()
-        self.lbl_status_icon.setFixedSize(60, 60)
-        self.lbl_status_icon.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-        self.status_layout.addWidget(self.lbl_status_icon, alignment=QtCore.Qt.AlignmentFlag.AlignCenter)
-
-        self.lbl_status_title = QtWidgets.QLabel("Validando credenciais...")
+        self.lbl_status_title = QtWidgets.QLabel("Conexão Estabelecida!")
         self.lbl_status_title.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
         self.status_layout.addWidget(self.lbl_status_title)
 
-        self.lbl_status_desc = QtWidgets.QLabel("Consultando a API oficial da LG ThinQ e listando seus dispositivos.")
+        self.lbl_status_desc = QtWidgets.QLabel("")
         self.lbl_status_desc.setWordWrap(True)
         self.lbl_status_desc.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
         self.status_layout.addWidget(self.lbl_status_desc)
@@ -406,6 +355,12 @@ class CredentialsDialog(QtWidgets.QDialog):
         self.status_layout.addWidget(self.btn_status_action)
 
         self.stack.addWidget(self.page_status)
+
+        # Botão animado por cima de tudo (desenha a si mesmo; não recebe cliques)
+        self.morph_button = LoadingSuccessButton(self.container, self.palette, self.btn_validate.text())
+        self.morph_button.travel_arrived.connect(self._on_morph_arrived)
+        self.morph_button.result_shown.connect(self._on_morph_result_shown)
+        self.morph_button.returned.connect(self._on_morph_returned)
 
     def _apply_theme(self):
         """Aplica os estilos com tipografia no padrão Notion (Inter) e paleta ativa."""
@@ -684,6 +639,8 @@ class CredentialsDialog(QtWidgets.QDialog):
         """)
 
         self.btn_status_action.setStyleSheet(self.btn_validate.styleSheet())
+        if hasattr(self, "morph_button"):
+            self.morph_button.set_palette(p)
 
     def _update_eye_icon(self):
         svg = SVG_EYE if self._pat_visible else SVG_EYE_OFF
@@ -705,15 +662,17 @@ class CredentialsDialog(QtWidgets.QDialog):
             self.input_country.setText(creds.get("country", "BR"))
             self.input_client_id.setText(creds.get("client_id", "windows_ac_tray_app"))
 
-    def _step_spin(self):
-        """Gera efeito de rotação no ícone de atualização durante o loading."""
-        self._spin_angle = (self._spin_angle + 24) % 360
-        base_pix = svg_to_pixmap(SVG_REFRESH, 52, 52, self.palette["accent_primary"])
-        transform = QtGui.QTransform().rotate(self._spin_angle)
-        rotated_pix = base_pix.transformed(transform, QtCore.Qt.TransformationMode.SmoothTransformation)
-        self.lbl_status_icon.setPixmap(rotated_pix)
+    # ------------------------------------------------------------------
+    # Fluxo do teste de conexão
+    # ------------------------------------------------------------------
+    def _set_form_enabled(self, enabled: bool):
+        for w in (self.input_pat, self.input_country, self.input_client_id, self.btn_toggle_pat,
+                  self.btn_pat_portal, self.btn_cancel, self.btn_validate):
+            w.setEnabled(enabled)
 
     def _start_validation(self):
+        if self._pending_request is not None or self.morph_button.state != "idle":
+            return
         pat = self.input_pat.text().strip()
         country = self.input_country.text().strip().upper()
         client_id = self.input_client_id.text().strip()
@@ -723,59 +682,119 @@ class CredentialsDialog(QtWidgets.QDialog):
             self.input_pat.setFocus()
             return
 
+        # 1. Carregando: o botão fecha num círculo com spinner no próprio lugar
+        rect = QtCore.QRect(self.btn_validate.mapTo(self.container, QtCore.QPoint(0, 0)), self.btn_validate.size())
+        self._set_form_enabled(False)
+        self.btn_validate.hide()
+        self.morph_button.start_loading(rect)
+
+        self._result = None
+        self._pending_request = self._client.validate_credentials(pat, country, client_id)
+
+    def _on_validation_finished(self, request_id: int, ok: bool, payload):
+        if request_id != self._pending_request:
+            return
+        self._pending_request = None
+        self._result = (ok, payload)
+        wait = max(0.0, MIN_LOADING_SECONDS - self.morph_button.loading_elapsed())
+        QtCore.QTimer.singleShot(int(wait * 1000), self._reveal_result)
+
+    def _reveal_result(self):
+        # 2. O formulário some e o círculo (ainda girando) vai para o meio da tela
+        if self._result is None or self.morph_button.state != "loading":
+            return
+        self._form_fade.t = 0
+        self._fade_clock.wake()
+        center = QtCore.QPointF(self.container.width() / 2, self.container.height() / 2)
+        self.morph_button.travel_to(center)
+
+    def _on_morph_arrived(self):
+        # 3. No centro: abre em verde com check ou em vermelho com X
+        ok, payload = self._result
+        self._fill_status(ok, payload)
         self.stack.setCurrentIndex(1)
-        self.lbl_status_title.setText("Conectando à LG ThinQ...")
-        self.lbl_status_desc.setText("Autenticando token e verificando comunicação com o ar-condicionado.")
-        self.btn_status_action.hide()
-        self.device_card.hide()
-        self.device_combo.hide()
+        self.morph_button.finish(ok, "Conectado" if ok else "Falhou")
 
-        self._spin_angle = 0
-        self._step_spin()
-        self._spin_timer.start()
+    def _on_morph_result_shown(self):
+        # 4. A pílula sobe para o topo e a mensagem aparece embaixo dela
+        self.page_status.layout().activate()
+        slot = self.pill_slot.mapTo(self.container, self.pill_slot.rect().center())
+        self.morph_button.move_to(QtCore.QPointF(slot) + QtCore.QPointF(0.5, 0.5))
+        QtCore.QTimer.singleShot(140, self._show_message)
 
-        self._worker = ValidationWorker(pat, country, client_id)
-        self._worker.finished_success.connect(self._on_validation_success)
-        self._worker.finished_error.connect(self._on_validation_error)
-        self._worker.start()
+    def _show_message(self):
+        self._msg_fade.t = 1
+        self._fade_clock.wake()
+        self.btn_status_action.setFocus()
 
-    def _on_validation_success(self, devices: list):
-        self._spin_timer.stop()
-        self._devices_found = devices
-        self.lbl_status_icon.setPixmap(svg_to_pixmap(SVG_CHECK_CIRCLE, 56, 56, self.palette["accent_green"]))
-        self.lbl_status_title.setText("Conexão Estabelecida!")
-
-        count = len(devices)
-        if count == 1:
-            dev = devices[0]
-            self.lbl_status_desc.setText("Aparelho identificado com sucesso e pronto para uso no painel.")
-            self.lbl_device_alias.setText(dev["alias"])
-            self.lbl_device_model.setText(f"Modelo: {dev['model']}")
-            self.device_card.show()
-            self.device_combo.hide()
+    def _fill_status(self, ok: bool, payload):
+        if ok:
+            devices = payload
+            self._devices_found = devices
+            self.lbl_status_title.setText("Tudo pronto para controlar seu ar")
+            if len(devices) == 1:
+                dev = devices[0]
+                self.lbl_status_desc.setText("Seu token funcionou e encontramos o aparelho abaixo. "
+                                             "Salve para começar a usar o painel.")
+                self.lbl_device_alias.setText(dev["alias"])
+                self.lbl_device_model.setText(f"Modelo: {dev['model']}")
+                self.device_card.show()
+                self.device_combo.hide()
+            else:
+                self.lbl_status_desc.setText(f"Seu token funcionou e encontramos {len(devices)} aparelhos LG na sua conta. "
+                                             "Escolha qual o painel vai controlar:")
+                self.device_combo.clear()
+                for d in devices:
+                    self.device_combo.addItem(f"{d['alias']} ({d['model']})", d["deviceId"])
+                self.device_combo.show()
+                self.device_card.hide()
+            self.btn_status_action.setText("Salvar e Abrir Painel")
         else:
-            self.lbl_status_desc.setText(f"Encontramos {count} aparelhos LG na sua conta. Selecione qual controlar no painel:")
-            self.device_combo.clear()
-            for d in devices:
-                self.device_combo.addItem(f"{d['alias']} ({d['model']})", d["deviceId"])
-            self.device_combo.show()
+            self._devices_found = []
+            self.lbl_status_title.setText("Não conseguimos conectar")
+            self.lbl_status_desc.setText(str(payload))
             self.device_card.hide()
-
-        self.btn_status_action.setText("Concluir e Abrir Painel")
+            self.device_combo.hide()
+            self.btn_status_action.setText("Voltar e Corrigir")
         self.btn_status_action.show()
 
-    def _on_validation_error(self, err_msg: str):
-        self._spin_timer.stop()
-        self.lbl_status_icon.setPixmap(svg_to_pixmap(SVG_ALERT_CIRCLE, 56, 56, self.palette["accent_red"]))
-        self.lbl_status_title.setText("Falha na Autenticação")
-        self.lbl_status_desc.setText(err_msg)
-        self.device_card.hide()
-        self.device_combo.hide()
+    def _go_back_to_form(self):
+        # Caminho inverso: mensagem some, formulário volta e o botão desliza de volta ao lugar
+        self._msg_fade.t = 0
+        self._fade_clock.wake()
 
-        self.btn_status_action.setText("Voltar e Corrigir")
-        self.btn_status_action.show()
+        def back():
+            self.stack.setCurrentIndex(0)
+            self._form_fade.t = 1
+            self._fade_clock.wake()
+            self.morph_button.go_back()
+        QtCore.QTimer.singleShot(160, back)
+
+    def _on_morph_returned(self):
+        self.btn_validate.show()
+        self._set_form_enabled(True)
+        self.input_pat.setFocus()
+
+    def _fade_frame(self, dt: float):
+        self._form_fade.step(dt)
+        self._msg_fade.step(dt)
+
+    @staticmethod
+    def _set_effect_opacity(effect: QtWidgets.QGraphicsOpacityEffect, value: float):
+        # Totalmente opaco: desliga o efeito para o Qt desenhar o widget direto (texto nítido)
+        value = clamp(value, 0, 1)
+        effect.setOpacity(value)
+        effect.setEnabled(value < 0.999)
+
+    def _fade_render(self):
+        self._set_effect_opacity(self._form_opacity, self._form_fade.x)
+        m = self._msg_fade.x
+        self._set_effect_opacity(self._msg_opacity, m)
+        self.status_layout.setContentsMargins(12, 22 + round((1 - clamp(m, 0, 1.2)) * 12), 12, 12)
 
     def _on_status_action_clicked(self):
+        if self._msg_fade.t < 1:
+            return
         if self._devices_found:
             selected_device_id = self._devices_found[0]["deviceId"]
             if self.device_combo.isVisible() and self.device_combo.count() > 0:
@@ -800,8 +819,19 @@ class CredentialsDialog(QtWidgets.QDialog):
             })
             self.accept()
         else:
-            self.stack.setCurrentIndex(0)
-            self.input_pat.setFocus()
+            self._go_back_to_form()
+
+    def done(self, result: int):
+        self._pending_request = None
+        self.morph_button.stop()
+        self._fade_clock.stop()
+        try:
+            self._client.validation_finished.disconnect(self._on_validation_finished)
+        except (RuntimeError, TypeError):
+            pass
+        if self._owns_client:
+            self._client.close()
+        super().done(result)
 
     # Atalhos de Teclado
     def keyPressEvent(self, event: QtGui.QKeyEvent):
