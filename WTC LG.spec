@@ -68,6 +68,7 @@ a = Analysis(
         'credentials_backend',
         'credentials_dialog',
         'loading_success',
+        'clear_data_dialog',
         'thinqconnect',
         'aiohttp',
     ],

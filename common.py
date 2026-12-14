@@ -60,3 +60,16 @@ def svg_to_pixmap(svg_text: str, width: int = 24, height: int = 24, color: str =
     renderer.render(painter)
     painter.end()
     return pix
+
+
+def animations_enabled() -> bool:
+    """Respeita "Mostrar animações no Windows" (equivalente ao prefers-reduced-motion)."""
+    try:
+        import ctypes
+        SPI_GETCLIENTAREAANIMATION = 0x1042
+        value = ctypes.c_bool(True)
+        if ctypes.windll.user32.SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, ctypes.byref(value), 0):
+            return bool(value.value)
+    except Exception:
+        pass
+    return True

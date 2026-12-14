@@ -100,9 +100,6 @@ TRANSLATIONS = {
         "ac_color_white": "Classic White",
         "ac_color_black": "Artcool Black",
         "clear_data": "Clear Credentials & Data...",
-        "clear_data_title": "Reset Application Data",
-        "clear_data_confirm": "Are you sure you want to permanently disconnect and delete all your LG ThinQ credentials and local settings from this computer?\n\nThis action cannot be undone.",
-        "clear_data_success": "All credentials, vault files, and saved preferences have been permanently removed from this computer.",
         "command_failed_title": "Command not sent",
         "command_failed": "The AC did not respond. The panel was synced with the real device state.",
     },
@@ -144,9 +141,6 @@ TRANSLATIONS = {
         "ac_color_white": "Branco Clássico",
         "ac_color_black": "Preto Artcool",
         "clear_data": "Excluir Credenciais e Dados...",
-        "clear_data_title": "Redefinir Dados do Aplicativo",
-        "clear_data_confirm": "Tem certeza que deseja desconectar e apagar permanentemente todas as suas credenciais LG ThinQ e configurações locais deste computador?\n\nEsta ação não poderá ser desfeita.",
-        "clear_data_success": "Todas as credenciais, arquivos do cofre e preferências salvas foram excluídos permanentemente deste computador.",
         "command_failed_title": "Comando não enviado",
         "command_failed": "O ar-condicionado não respondeu. O painel foi sincronizado com o estado real do aparelho.",
     },
@@ -188,9 +182,6 @@ TRANSLATIONS = {
         "ac_color_white": "Blanco Clásico",
         "ac_color_black": "Negro Artcool",
         "clear_data": "Eliminar Credenciales y Datos...",
-        "clear_data_title": "Restablecer Datos de la Aplicación",
-        "clear_data_confirm": "¿Está seguro de que desea desconectar y eliminar permanentemente todas sus credenciales de LG ThinQ y configuraciones locales de esta computadora?\n\nEsta acción no se puede deshacer.",
-        "clear_data_success": "Todas las credenciales, archivos de la bóveda y preferencias guardadas se han eliminado permanentemente de esta computadora.",
         "command_failed_title": "Comando no enviado",
         "command_failed": "El aire acondicionado no respondió. El panel se sincronizó con el estado real del equipo.",
     }
@@ -1735,97 +1726,26 @@ class ACPanelWidget(QtWidgets.QFrame):
             was_visible = True
             win.hide()
 
-        resolved = self._resolve_theme()
-        pal = get_palette(resolved)
-
-        box = QtWidgets.QMessageBox(None)
-        box.setWindowFlags(
-            QtCore.Qt.WindowType.Dialog
-            | QtCore.Qt.WindowType.WindowStaysOnTopHint
+        # Um único diálogo no estilo do app (sem QMessageBox, sem som de alerta do Windows):
+        # confirmação -> exclusão animada em etapas -> resumo do que foi removido -> OK
+        from clear_data_dialog import ClearDataDialog
+        dlg = ClearDataDialog(
+            theme_mode=self.theme_mode,
+            language=self.language,
+            on_disconnect=self._client.close,
         )
-        box.setWindowTitle(self.tr_text("clear_data_title"))
-        box.setText(self.tr_text("clear_data_confirm"))
-        box.setIcon(QtWidgets.QMessageBox.Icon.Warning)
+        dlg.raise_()
+        dlg.activateWindow()
+        dlg.exec()
 
-        # Estilização consistente com o tema e cantos elegantes
-        box.setStyleSheet(f"""
-            QMessageBox {{
-                background-color: {pal["bg_color"]};
-                font-family: {FONT_STACK};
-            }}
-            QLabel {{
-                color: {pal["text_primary"]};
-                font-size: 13px;
-                font-family: {FONT_STACK};
-                line-height: 1.4;
-            }}
-            QPushButton {{
-                background-color: {pal["card_bg"]};
-                color: {pal["text_primary"]};
-                border: 1px solid {pal["border_color"]};
-                border-radius: 8px;
-                padding: 7px 18px;
-                font-size: 13px;
-                font-weight: 600;
-                font-family: {FONT_STACK};
-                min-width: 90px;
-            }}
-            QPushButton:hover {{
-                background-color: {pal["card_hover"]};
-                border: 1px solid {pal["border_hover"]};
-            }}
-        """)
-
-        btn_delete = box.addButton(
-            "Excluir Permanentemente" if self.language == "pt" else ("Delete Permanently" if self.language == "en" else "Eliminar Permanentemente"),
-            QtWidgets.QMessageBox.ButtonRole.DestructiveRole
-        )
-        btn_delete.setStyleSheet("""
-            QPushButton {
-                background-color: #DC2626;
-                color: #FFFFFF;
-                border: 1px solid #B91C1C;
-            }
-            QPushButton:hover {
-                background-color: #EF4444;
-            }
-        """)
-
-        btn_cancel = box.addButton(
-            "Cancelar" if self.language in ["pt", "es"] else "Cancel",
-            QtWidgets.QMessageBox.ButtonRole.RejectRole
-        )
-        box.setDefaultButton(btn_cancel)
-
-        box.raise_()
-        box.activateWindow()
-        box.exec()
-
-        if box.clickedButton() == btn_delete:
-            import credentials_backend
-            credentials_backend.purge_all_app_data()
-
-            info_box = QtWidgets.QMessageBox(None)
-            info_box.setWindowFlags(
-                QtCore.Qt.WindowType.Dialog
-                | QtCore.Qt.WindowType.WindowStaysOnTopHint
-            )
-            info_box.setWindowTitle(self.tr_text("clear_data_title"))
-            info_box.setText(self.tr_text("clear_data_success"))
-            info_box.setIcon(QtWidgets.QMessageBox.Icon.Information)
-            info_box.setStyleSheet(box.styleSheet())
-            info_box.raise_()
-            info_box.activateWindow()
-            info_box.exec()
-
+        if dlg.data_deleted:
             # Encerra o aplicativo de forma limpa
             app = QtWidgets.QApplication.instance()
             if app:
                 app.quit()
-        else:
+        elif was_visible and isinstance(win, FullTrayWindow):
             # Se cancelou e o painel estava aberto, reexibe o painel
-            if was_visible and isinstance(win, FullTrayWindow):
-                win.show_popup()
+            win.show_popup()
 
     def _build_ui(self):
         layout = QtWidgets.QVBoxLayout(self)
