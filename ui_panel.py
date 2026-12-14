@@ -1364,7 +1364,7 @@ class ACPanelWidget(QtWidgets.QFrame):
 
         self._temp_debounce_timer = QtCore.QTimer(self)
         self._temp_debounce_timer.setSingleShot(True)
-        self._temp_debounce_timer.setInterval(400)
+        self._temp_debounce_timer.setInterval(250)
         self._temp_debounce_timer.timeout.connect(self._send_temp_command)
 
         self.setFixedWidth(450)
